@@ -1,4 +1,6 @@
 #include "zkacc.h"
+#include <omp.h>
+#include <chrono>
 
 // PCS
 void PCS::setup(uint32_t D) {
@@ -55,13 +57,13 @@ void PCS::setup(uint32_t D) {
 
 G1 PCS::commit_g1(const FrVec &p) {
     G1 ret; ret.clear();
-    G1::mulVec(ret, &pp.g1si[0], &p[0], p.size());
+    G1::mulVecMT(ret, &pp.g1si[0], &p[0], p.size(), numThreads());
     return ret;
 }
 
 G2 PCS::commit_g2(const FrVec &p) {
     G2 ret; ret.clear();
-    G2::mulVec(ret, &pp.g2si[0], &p[0], p.size());
+    G2::mulVecMT(ret, &pp.g2si[0], &p[0], p.size(), numThreads());
     return ret;
 }
 
@@ -122,7 +124,7 @@ void ZKMP::prove(G2 C_I, G2 C_A, G1 pi_I, Fr r_I, Fr r_A) {
     finalExp(R_3, R_3);
 
     // Make a challenge
-    string buf=P_1.getStr()+P_2.getStr()+R_1.getStr()+R_2.getStr()+R_3.getStr();
+    string buf=C_I.getStr(mcl::IoSerialize)+C_A.getStr(mcl::IoSerialize)+P_1.getStr(mcl::IoSerialize)+P_2.getStr(mcl::IoSerialize)+R_1.getStr(mcl::IoSerialize)+R_2.getStr(mcl::IoSerialize)+R_3.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);
 
@@ -145,7 +147,7 @@ void ZKMP::prove(G2 C_I, G2 C_A, G1 pi_I, Fr r_I, Fr r_A) {
 
 bool ZKMP_verify(ZKMP *pi) {
 
-    string buf=pi->msg.P_1.getStr()+pi->msg.P_2.getStr()+pi->msg.R_1.getStr()+pi->msg.R_2.getStr()+pi->msg.R_3.getStr();
+    string buf=pi->C_I.getStr(mcl::IoSerialize)+pi->C_A.getStr(mcl::IoSerialize)+pi->msg.P_1.getStr(mcl::IoSerialize)+pi->msg.P_2.getStr(mcl::IoSerialize)+pi->msg.R_1.getStr(mcl::IoSerialize)+pi->msg.R_2.getStr(mcl::IoSerialize)+pi->msg.R_3.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);
 
@@ -181,55 +183,128 @@ bool ZKMP_verify(ZKMP *pi) {
 
 
 // AZKMP
-void AZKMP::init(ZKAccSetup &setup) {
+// CRS for AZKMP
+void AZKMPCRS::setup(ZKAccSetup &setup, uint32_t Nmax) {
+    this->Nmax = Nmax;
+    this->g_tau.resize(Nmax);
+    this->g_r.resize(Nmax);
+    #pragma omp parallel for
+    for (uint32_t i = 0; i < Nmax; i++) {
+        hashAndMapToG1(this->g_tau[i], "PrivHZChain-AZKMP-g_tau-" + to_string(i));
+        hashAndMapToG1(this->g_r[i], "PrivHZChain-AZKMP-g_r-" + to_string(i));
+    }
+    hashAndMapToG1(this->g_A, "PrivHZChain-AZKMP-g_A");
+    hashAndMapToG1(this->g_delta, "PrivHZChain-AZKMP-g_delta");
+
+    // Digest of (pp, g)
+    auto digest_t0 = std::chrono::steady_clock::now();
+    uint32_t D = setup.pcs->pp.g1si.size();
+    vector<string> parts(D + Nmax);
+    #pragma omp parallel for
+    for (uint32_t i = 0; i < D + Nmax; i++) {
+        if (i < D) parts[i] = setup.pcs->pp.g1si[i].getStr(mcl::IoSerialize) + setup.pcs->pp.g2si[i].getStr(mcl::IoSerialize);
+        else parts[i] = this->g_tau[i-D].getStr(mcl::IoSerialize) + this->g_r[i-D].getStr(mcl::IoSerialize);
+    }
+    string buf;
+    for (uint32_t i = 0; i < D; i++) {
+        buf += parts[i].substr(0, 48);
+    }
+    for (uint32_t i = 0; i < D; i++) {
+        buf += parts[i].substr(48);
+    }
+    buf += setup.Frakg.getStr(mcl::IoSerialize);
+    buf += setup.Frakh.getStr(mcl::IoSerialize);
+    buf += setup.h2.getStr(mcl::IoSerialize);
+    for (uint32_t i = D; i < D + Nmax; i++) {
+        buf += parts[i];
+    }
+    buf += this->g_A.getStr(mcl::IoSerialize);
+    buf += this->g_delta.getStr(mcl::IoSerialize);
+    Fr digest;
+    digest.setHashOf(buf);
+    this->digest = digest.getStr(mcl::IoSerialize);
+    this->digest_us = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - digest_t0).count() / 1000.0;
+}
+
+void AZKMP::init(ZKAccSetup &setup, AZKMPCRS &crs) {
     this->setup = setup;
+    this->crs = &crs;
 }
 
 void AZKMP::prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A) {
     uint32_t n = C_I.size();
+    if (n < 1 || n > this->crs->Nmax) throw std::runtime_error("AZKMP: batch size out of range");
 
     this->C_I = C_I;
     this->C_A = C_A;
 
     // Sample Randoms
-    Fr tau_1; Fr tau_2; Fr r_r_A; Fr r_tau_1; Fr r_tau_2;
-    FrVec r_r_is; FrVec r_delta_1s; FrVec r_delta_2s;
+    Fr delta_2; Fr r_r_A; Fr r_delta_2;
+    FrVec tau_1s; FrVec tau_2s;
+    FrVec r_r_is; FrVec r_tau_1s; FrVec r_tau_2s; FrVec r_delta_1s; FrVec r_delta_2s;
 
-    r_r_is.resize(n); r_delta_1s.resize(n); r_delta_2s.resize(n);
+    tau_1s.resize(n); tau_2s.resize(n);
+    r_r_is.resize(n); r_tau_1s.resize(n); r_tau_2s.resize(n); r_delta_1s.resize(n); r_delta_2s.resize(n);
 
     for (uint32_t i = 0; i < n; i++) {
+        tau_1s[i].setByCSPRNG();
+        tau_2s[i].setByCSPRNG();
         r_r_is[i].setByCSPRNG();
+        r_tau_1s[i].setByCSPRNG();
+        r_tau_2s[i].setByCSPRNG();
         r_delta_1s[i].setByCSPRNG();
-        r_delta_2s[i].setByCSPRNG();         
-    }    
+        r_delta_2s[i].setByCSPRNG();
+    }
 
-    tau_1.setByCSPRNG(); tau_2.setByCSPRNG();
-    r_r_A.setByCSPRNG(); r_tau_1.setByCSPRNG(); r_tau_2.setByCSPRNG();
+    delta_2.setByCSPRNG();
+    r_r_A.setByCSPRNG(); r_delta_2.setByCSPRNG();
 
-
-    // Assign Memory for Deltas 
+    // Assign Memory for Deltas
     FrVec delta_1s; FrVec delta_2s;
     delta_1s.resize(n); delta_2s.resize(n);
 
     // Compute P1 & P2
-    G1 Frakg_tau_1 = this->setup.Frakg * tau_1;
-    this->msg.P_1 = (this->setup.g1 * tau_1) + (this->setup.Frakg * tau_2);        
+    this->msg.P_1s.resize(n);
     this->msg.P_2s.resize(n);
 
     // Merged Loops for Parallelization Efficiency
+    #pragma omp parallel for
     for (uint32_t i = 0; i < n; i++) {
-        delta_1s[i] = (r_I[i] * tau_1);
-        delta_2s[i] = (r_I[i] * tau_2);        
-        this->msg.P_2s[i] = (pi_I[i] + Frakg_tau_1);
+        delta_1s[i] = (r_I[i] * tau_1s[i]);
+        delta_2s[i] = (r_I[i] * tau_2s[i]);
+        this->msg.P_1s[i] = (this->setup.g1 * tau_1s[i]) + (this->setup.Frakg * tau_2s[i]);
+        this->msg.P_2s[i] = (pi_I[i] + (this->setup.Frakg * tau_1s[i]));
     }
 
-    // Obtain a challenge alpha
-    string buf = this->msg.P_1.getStr();
+    // Compute S
+    vector<G1> crsBase; crsBase.resize(2*n+2);
+    FrVec SExpon; SExpon.resize(2*n+2);
     for (uint32_t i = 0; i < n; i++) {
-        buf += this->msg.P_2s[i].getStr();
+        crsBase[i] = this->crs->g_tau[i];
+        crsBase[n+i] = this->crs->g_r[i];
+        SExpon[i] = tau_1s[i];
+        SExpon[n+i] = r_I[i];
     }
+    crsBase[2*n] = this->crs->g_A;
+    crsBase[2*n+1] = this->crs->g_delta;
+    SExpon[2*n] = r_A;
+    SExpon[2*n+1] = delta_2;
+    G1::mulVecMT(this->msg.S, &crsBase[0], &SExpon[0], 2*n+2, numThreads());
+
+    // Obtain a challenge alpha
+    string buf = this->crs->digest + Fr(n).getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < n; i++) {
+        buf += C_I[i].getStr(mcl::IoSerialize);
+    }
+    buf += C_A.getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < n; i++) {
+        buf += this->msg.P_1s[i].getStr(mcl::IoSerialize);
+        buf += this->msg.P_2s[i].getStr(mcl::IoSerialize);
+    }
+    buf += this->msg.S.getStr(mcl::IoSerialize);
     Fr alpha;
-    alpha.setHashOf(buf);
+    alpha.setHashOf("PrivHZChain-AZKMP-H1-v1" + buf);
 
     // Prepare alpha's powers
     FrVec alphaPows;
@@ -239,16 +314,19 @@ void AZKMP::prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A) 
     }
 
     // Compute R1
-    this->msg.R_1 = (this->setup.g1 * r_tau_1) + (this->setup.Frakg * r_tau_2);
+    this->msg.R_1 = (this->setup.g1 * innerProd(alphaPows, r_tau_1s)) + (this->setup.Frakg * innerProd(alphaPows, r_tau_2s));
 
     // Compute R2
-    // Step 1. Aggregate powers
-    Fr agg_r_r_I = innerProd(alphaPows, r_r_is);
-    Fr agg_r_delta_1s = innerProd(alphaPows, r_delta_1s);
-    Fr agg_r_delta_2s = innerProd(alphaPows, r_delta_2s);
-    
-    // Step 2. Compute R2
-    this->msg.R_2 = (this->msg.P_1 * agg_r_r_I) + (this->setup.g1 * (- agg_r_delta_1s)) + (this->setup.Frakg * (- agg_r_delta_2s));
+    vector<G1> R2Base; R2Base.resize(n+2);
+    for (uint32_t i = 0; i < n; i++) {
+        R2Base[i] = this->msg.P_1s[i];
+    }
+    R2Base[n] = this->setup.g1;
+    R2Base[n+1] = this->setup.Frakg;
+    FrVec R2Expon = hadProduct(alphaPows, r_r_is);
+    R2Expon.push_back(-innerProd(alphaPows, r_delta_1s));
+    R2Expon.push_back(-innerProd(alphaPows, r_delta_2s));
+    G1::mulVecMT(this->msg.R_2, &R2Base[0], &R2Expon[0], n+2, numThreads());
 
     // Compute R3
     // IDEA: Merge MSM operations in a part
@@ -257,10 +335,10 @@ void AZKMP::prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A) 
     G1 second; vector<G1> secondMSMBase; secondMSMBase.resize(n+1);
     for (uint32_t i = 0; i < n; i++) {
         firstMSMBase[i] = C_I[i];
-    }    
+    }
     for (uint32_t i = 0; i < n; i++) {
         secondMSMBase[i] = (this->msg.P_2s[i]);
-    }        
+    }
     firstMSMBase[n] = (this->setup.h2);
     secondMSMBase[n] = (this->setup.g1);
 
@@ -268,7 +346,7 @@ void AZKMP::prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A) 
     FrVec firstMSMExpon; firstMSMExpon.resize(n+1);
     FrVec secondMSMExpon; secondMSMExpon.resize(n+1);
     for (uint32_t i = 0; i < n; i++) {
-        firstMSMExpon[i] = (alphaPows[i] * r_tau_1);
+        firstMSMExpon[i] = (alphaPows[i] * r_tau_1s[i]);
         secondMSMExpon[i] = (alphaPows[i] * r_r_is[i]);
     }
     firstMSMExpon[n] = (
@@ -278,92 +356,132 @@ void AZKMP::prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A) 
         (- sumAllComps(alphaPows)) * r_r_A
     );
     // Final MSM for each part
-    G2::mulVecMT(first, &firstMSMBase[0], &firstMSMExpon[0], n+1);
-    G1::mulVecMT(second, &secondMSMBase[0], &secondMSMExpon[0], n+1);
-    
+    G2::mulVecMT(first, &firstMSMBase[0], &firstMSMExpon[0], n+1, numThreads());
+    G1::mulVecMT(second, &secondMSMBase[0], &secondMSMExpon[0], n+1, numThreads());
+
     // Do a final pairing loop
     G1 leftMP[2] = {this->setup.Frakg, second};
     G2 rightMP[2] = {first, this->setup.h2};
-    GT R3; 
+    GT R3;
     millerLoopVec(R3, leftMP, rightMP, 2);
     finalExp(R3, R3);
     this->msg.R_3 = R3;
 
-    buf += this->msg.R_1.getStr();
-    buf += this->msg.R_2.getStr();
-    buf += this->msg.R_3.getStr();
+    // Compute R4
+    FrVec R4Expon; R4Expon.resize(2*n+2);
+    for (uint32_t i = 0; i < n; i++) {
+        R4Expon[i] = r_tau_1s[i];
+        R4Expon[n+i] = r_r_is[i];
+    }
+    R4Expon[2*n] = r_r_A;
+    R4Expon[2*n+1] = r_delta_2;
+    G1::mulVecMT(this->msg.R_4, &crsBase[0], &R4Expon[0], 2*n+2, numThreads());
 
+    // Obtain a challenge c
+    buf += alpha.getStr(mcl::IoSerialize);
+    buf += this->msg.R_1.getStr(mcl::IoSerialize);
+    buf += this->msg.R_2.getStr(mcl::IoSerialize);
+    buf += this->msg.R_3.getStr(mcl::IoSerialize);
+    buf += this->msg.R_4.getStr(mcl::IoSerialize);
     Fr c;
-    c.setHashOf(buf);
+    c.setHashOf("PrivHZChain-AZKMP-H2-v1" + buf);
 
     // Prepare Responses
     this->response.s_r_A = r_r_A + c * r_A;
-    this->response.s_tau_1 = r_tau_1 + c * tau_1;
-    this->response.s_tau_2 = r_tau_2 + c * tau_2;
+    this->response.s_delta_2 = r_delta_2 + c * delta_2;
+    this->response.sbar_tau_2 = innerProd(alphaPows, r_tau_2s) + c * innerProd(alphaPows, tau_2s);
+    this->response.sbar_delta_1 = innerProd(alphaPows, r_delta_1s) + c * innerProd(alphaPows, delta_1s);
+    this->response.sbar_delta_2 = innerProd(alphaPows, r_delta_2s) + c * innerProd(alphaPows, delta_2s);
 
+    this->response.s_tau_1s.resize(n);
     this->response.s_r_Is.resize(n);
-    this->response.s_delta_1s.resize(n);
-    this->response.s_delta_2s.resize(n);
 
     for (uint32_t i = 0; i < n; i++) {
+        this->response.s_tau_1s[i] = (
+            r_tau_1s[i] + c * tau_1s[i]
+        );
         this->response.s_r_Is[i] = (
             r_r_is[i] + c * r_I[i]
         );
-        this->response.s_delta_1s[i] = (
-            r_delta_1s[i] + c * delta_1s[i]
-        );
-        this->response.s_delta_2s[i] = (
-            r_delta_2s[i] + c * delta_2s[i]
-        );                        
     }
     // Done!
 }
 
 
 
-bool AZKMP_verify(AZKMP *pi) {
+bool AZKMP_verify(AZKMP *pi, AZKMPCRS &crs) {
     uint32_t n = pi->msg.P_2s.size();
 
-    // Retrieve Challenges
-    string buf = pi->msg.P_1.getStr();
-    for (uint32_t i = 0; i < n; i++) {
-        buf += pi->msg.P_2s[i].getStr();
-    }
+    // Check batch size and lengths
+    if (n < 1 || n > crs.Nmax) return false;
+    if (pi->C_I.size() != n || pi->msg.P_1s.size() != n ||
+        pi->response.s_tau_1s.size() != n || pi->response.s_r_Is.size() != n) return false;
 
+    // Check group membership
+    for (uint32_t i = 0; i < n; i++) {
+        if (!pi->C_I[i].isValid() || !pi->msg.P_1s[i].isValid() || !pi->msg.P_2s[i].isValid()) return false;
+    }
+    if (!pi->C_A.isValid() || !pi->msg.S.isValid() || !pi->msg.R_1.isValid() ||
+        !pi->msg.R_2.isValid() || !isValidGT(pi->msg.R_3) || !pi->msg.R_4.isValid()) return false;
+
+    // Retrieve Challenges
+    string buf = crs.digest + Fr(n).getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < n; i++) {
+        buf += pi->C_I[i].getStr(mcl::IoSerialize);
+    }
+    buf += pi->C_A.getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < n; i++) {
+        buf += pi->msg.P_1s[i].getStr(mcl::IoSerialize);
+        buf += pi->msg.P_2s[i].getStr(mcl::IoSerialize);
+    }
+    buf += pi->msg.S.getStr(mcl::IoSerialize);
 
     Fr alpha;
-    alpha.setHashOf(buf);
+    alpha.setHashOf("PrivHZChain-AZKMP-H1-v1" + buf);
 
-    buf += pi->msg.R_1.getStr();
-    buf += pi->msg.R_2.getStr();
-    buf += pi->msg.R_3.getStr();
+    buf += alpha.getStr(mcl::IoSerialize);
+    buf += pi->msg.R_1.getStr(mcl::IoSerialize);
+    buf += pi->msg.R_2.getStr(mcl::IoSerialize);
+    buf += pi->msg.R_3.getStr(mcl::IoSerialize);
+    buf += pi->msg.R_4.getStr(mcl::IoSerialize);
 
     Fr c;
-    c.setHashOf(buf);
+    c.setHashOf("PrivHZChain-AZKMP-H2-v1" + buf);
+
+    // Reject zero challenges
+    if (alpha.isZero() || c.isZero()) return false;
 
     // Prepare alpha's powers
     FrVec alphaPows;
     alphaPows.push_back(Fr(1));
     for (uint32_t i = 1; i < n; i++) {
         alphaPows.push_back(alphaPows[i-1] * alpha);
-    }    
+    }
 
     // Check Relations
-    G1 base[3] = {pi->msg.P_1, pi->setup.g1, pi->setup.Frakg};
+    vector<G1> base; base.resize(n+2);
+    for (uint32_t i = 0; i < n; i++) {
+        base[i] = pi->msg.P_1s[i];
+    }
+    base[n] = pi->setup.g1;
+    base[n+1] = pi->setup.Frakg;
 
     // First Relation
     G1 right1;
-    Fr expon1[3] = {-c, pi->response.s_tau_1, pi->response.s_tau_2};
-    G1::mulVec(right1, base, expon1, 3);
-    
+    FrVec expon1; expon1.resize(n+2);
+    for (uint32_t i = 0; i < n; i++) {
+        expon1[i] = (-c) * alphaPows[i];
+    }
+    expon1[n] = innerProd(alphaPows, pi->response.s_tau_1s);
+    expon1[n+1] = pi->response.sbar_tau_2;
+    G1::mulVec(right1, &base[0], &expon1[0], n+2);
+
     // Second Relation
     G1 right2;
-    Fr expon2[3] = {
-        innerProd(alphaPows, pi->response.s_r_Is),
-        -innerProd(alphaPows, pi->response.s_delta_1s),
-        -innerProd(alphaPows, pi->response.s_delta_2s)
-    };
-    G1::mulVec(right2, base, expon2, 3);
+    FrVec expon2 = hadProduct(alphaPows, pi->response.s_r_Is);
+    expon2.push_back(-pi->response.sbar_delta_1);
+    expon2.push_back(-pi->response.sbar_delta_2);
+    G1::mulVec(right2, &base[0], &expon2[0], n+2);
 
     // Third Relation
     GT right3;
@@ -371,7 +489,7 @@ bool AZKMP_verify(AZKMP *pi) {
     vector<G2> rightMP; rightMP.resize(n+2);
     for (uint32_t i = 0; i < n; i++) {
         leftMP[i] = (
-            (pi->setup.Frakg * (pi->response.s_tau_1 * alphaPows[i])) + \
+            (pi->setup.Frakg * (pi->response.s_tau_1s[i] * alphaPows[i])) +
             (pi->msg.P_2s[i] * ((-c) * alphaPows[i]))
         );
         rightMP[i] = (pi->C_I[i]);
@@ -381,7 +499,7 @@ bool AZKMP_verify(AZKMP *pi) {
     Fr sumAlpha = sumAllComps(alphaPows);
     leftMP[n] = (pi->setup.g1);
     rightMP[n] = (
-        (pi->C_A * (c * sumAlpha)) + \    
+        (pi->C_A * (c * sumAlpha)) +
         (pi->setup.h2 * ((-pi->response.s_r_A) * sumAlpha ))
     );
 
@@ -393,23 +511,42 @@ bool AZKMP_verify(AZKMP *pi) {
     _tmp_base[n] = (pi->setup.Frakg);
 
     FrVec _tmp_expon = hadProduct(alphaPows, pi->response.s_r_Is);
-    _tmp_expon.push_back(-innerProd(pi->response.s_delta_1s, alphaPows));
+    _tmp_expon.push_back(-pi->response.sbar_delta_1);
 
     G1 _tmp_MP_base;
     G1::mulVec(_tmp_MP_base, &_tmp_base[0], &_tmp_expon[0], n+1);
 
     leftMP[n+1] = (_tmp_MP_base);
-    rightMP[n+1] = (pi->setup.h2);    
+    rightMP[n+1] = (pi->setup.h2);
 
     // Do a final multipairing
     millerLoopVec(right3, &leftMP[0], &rightMP[0], n+2);
     finalExp(right3, right3);
 
+    // Fourth Relation
+    G1 right4;
+    vector<G1> base4; base4.resize(2*n+3);
+    FrVec expon4; expon4.resize(2*n+3);
+    for (uint32_t i = 0; i < n; i++) {
+        base4[i] = crs.g_tau[i];
+        base4[n+i] = crs.g_r[i];
+        expon4[i] = pi->response.s_tau_1s[i];
+        expon4[n+i] = pi->response.s_r_Is[i];
+    }
+    base4[2*n] = crs.g_A;
+    base4[2*n+1] = crs.g_delta;
+    base4[2*n+2] = pi->msg.S;
+    expon4[2*n] = pi->response.s_r_A;
+    expon4[2*n+1] = pi->response.s_delta_2;
+    expon4[2*n+2] = -c;
+    G1::mulVec(right4, &base4[0], &expon4[0], 2*n+3);
+
     bool flag1 = (pi->msg.R_1 == right1);
     bool flag2 = (pi->msg.R_2 == right2);
     bool flag3 = (pi->msg.R_3 == right3);
+    bool flag4 = (pi->msg.R_4 == right4);
 
-    return flag1 && flag2 && flag3;
+    return flag1 && flag2 && flag3 && flag4;
 }
 
 // Non-membership Proof
@@ -468,8 +605,8 @@ void ZKNMP::prove(G2 C_I, G2 C_A, G1 w_I, G1 w_A, Fr r_I, Fr r_A) {
     finalExp(R_5, R_5);
     this->msg.R_5 = R_5;
 
-    string buf=this->msg.P_1.getStr()+this->msg.P_2.getStr()+this->msg.Q_1.getStr()+this->msg.Q_2.getStr()+this->msg.R_1.getStr()+this->msg.R_2.getStr()
-    +this->msg.R_3.getStr()+this->msg.R_4.getStr()+this->msg.R_5.getStr();
+    string buf=this->C_I.getStr(mcl::IoSerialize)+this->C_A.getStr(mcl::IoSerialize)+this->msg.P_1.getStr(mcl::IoSerialize)+this->msg.P_2.getStr(mcl::IoSerialize)+this->msg.Q_1.getStr(mcl::IoSerialize)+this->msg.Q_2.getStr(mcl::IoSerialize)+this->msg.R_1.getStr(mcl::IoSerialize)+this->msg.R_2.getStr(mcl::IoSerialize)
+    +this->msg.R_3.getStr(mcl::IoSerialize)+this->msg.R_4.getStr(mcl::IoSerialize)+this->msg.R_5.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);      
 
@@ -485,8 +622,8 @@ void ZKNMP::prove(G2 C_I, G2 C_A, G1 w_I, G1 w_A, Fr r_I, Fr r_A) {
 
 
 bool ZKNMP_verify(ZKNMP *pi) {
-    string buf=pi->msg.P_1.getStr()+pi->msg.P_2.getStr()+pi->msg.Q_1.getStr()+pi->msg.Q_2.getStr()+pi->msg.R_1.getStr()+pi->msg.R_2.getStr()
-    +pi->msg.R_3.getStr()+pi->msg.R_4.getStr()+pi->msg.R_5.getStr();
+    string buf=pi->C_I.getStr(mcl::IoSerialize)+pi->C_A.getStr(mcl::IoSerialize)+pi->msg.P_1.getStr(mcl::IoSerialize)+pi->msg.P_2.getStr(mcl::IoSerialize)+pi->msg.Q_1.getStr(mcl::IoSerialize)+pi->msg.Q_2.getStr(mcl::IoSerialize)+pi->msg.R_1.getStr(mcl::IoSerialize)+pi->msg.R_2.getStr(mcl::IoSerialize)
+    +pi->msg.R_3.getStr(mcl::IoSerialize)+pi->msg.R_4.getStr(mcl::IoSerialize)+pi->msg.R_5.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);
 
@@ -628,8 +765,8 @@ void ZKSP::prove(G2 C_I, G2 C_J, G2 C_A, G1 pi_I, G1 pi_J, Fr r_I, Fr r_J, Fr r_
     finalExp(R_7, R_7);        
     this->msg.R_7 = R_7;
 
-    string buf=this->msg.P_1.getStr()+this->msg.P_2.getStr()+this->msg.P_3.getStr()+this->msg.P_4.getStr()+this->msg.R_1.getStr()+this->msg.R_2.getStr()
-    +this->msg.R_3.getStr()+this->msg.R_4.getStr()+this->msg.R_5.getStr()+this->msg.R_6.getStr()+this->msg.R_7.getStr();
+    string buf=this->C_I.getStr(mcl::IoSerialize)+this->C_J.getStr(mcl::IoSerialize)+this->C_A.getStr(mcl::IoSerialize)+this->msg.P_1.getStr(mcl::IoSerialize)+this->msg.P_2.getStr(mcl::IoSerialize)+this->msg.P_3.getStr(mcl::IoSerialize)+this->msg.P_4.getStr(mcl::IoSerialize)+this->msg.R_1.getStr(mcl::IoSerialize)+this->msg.R_2.getStr(mcl::IoSerialize)
+    +this->msg.R_3.getStr(mcl::IoSerialize)+this->msg.R_4.getStr(mcl::IoSerialize)+this->msg.R_5.getStr(mcl::IoSerialize)+this->msg.R_6.getStr(mcl::IoSerialize)+this->msg.R_7.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);
 
@@ -648,8 +785,8 @@ void ZKSP::prove(G2 C_I, G2 C_J, G2 C_A, G1 pi_I, G1 pi_J, Fr r_I, Fr r_J, Fr r_
 
 bool ZKSP_verify(ZKSP *pi) {
 
-    string buf=pi->msg.P_1.getStr()+pi->msg.P_2.getStr()+pi->msg.P_3.getStr()+pi->msg.P_4.getStr()+pi->msg.R_1.getStr()+pi->msg.R_2.getStr()
-        +pi->msg.R_3.getStr()+pi->msg.R_4.getStr()+pi->msg.R_5.getStr()+pi->msg.R_6.getStr()+pi->msg.R_7.getStr();
+    string buf=pi->C_I.getStr(mcl::IoSerialize)+pi->C_J.getStr(mcl::IoSerialize)+pi->C_A.getStr(mcl::IoSerialize)+pi->msg.P_1.getStr(mcl::IoSerialize)+pi->msg.P_2.getStr(mcl::IoSerialize)+pi->msg.P_3.getStr(mcl::IoSerialize)+pi->msg.P_4.getStr(mcl::IoSerialize)+pi->msg.R_1.getStr(mcl::IoSerialize)+pi->msg.R_2.getStr(mcl::IoSerialize)
+        +pi->msg.R_3.getStr(mcl::IoSerialize)+pi->msg.R_4.getStr(mcl::IoSerialize)+pi->msg.R_5.getStr(mcl::IoSerialize)+pi->msg.R_6.getStr(mcl::IoSerialize)+pi->msg.R_7.getStr(mcl::IoSerialize);
     Fr c;
     c.setHashOf(buf);
 
@@ -784,7 +921,7 @@ void PoKn::prove(PCS &pcs, G2 P, FrVec x, Fr r) {
         taus[i].setByCSPRNG();
     }
     G2 R;
-    G2::mulVecMT(R, &pcs.pp.g2si[0], &taus[0], n);
+    G2::mulVecMT(R, &pcs.pp.g2si[0], &taus[0], n, numThreads());
     R += pcs.pp.h2si[0] * taus[n];
 
     string buf = P.getStr() + R.getStr();  
@@ -811,5 +948,167 @@ bool PoKn_verify(PCS &pcs, PoKn *pi) {
     G2::mulVec(right, &pcs.pp.g2si[0], &pi->zs[0], n-1);
     right += pcs.pp.h2si[0] * pi->zs[n-1];
     return (left == right);
+}
+
+
+// Encoding of proofs
+// Byte length of one element under IoSerialize
+template <class T>
+static size_t eltSize() {
+    static size_t len = 0;
+    if (len == 0) {
+        T x; x.clear();
+        len = x.getStr(mcl::IoSerialize).size();
+    }
+    return len;
+}
+
+// Exact length and canonical encoding
+template <class T>
+static bool getElt(Reader &rd, T &x) {
+    size_t len = eltSize<T>();
+    if (rd.pos + len > rd.buf.size()) return false;
+    if (x.deserialize(&rd.buf[rd.pos], len, mcl::IoSerialize) != len) return false;
+    if (x.getStr(mcl::IoSerialize) != rd.buf.substr(rd.pos, len)) return false;
+    rd.pos += len;
+    return true;
+}
+
+void putU32(string &out, uint32_t x) {
+    for (int i = 0; i < 4; i++) out.push_back((char)((x >> (8 * i)) & 0xff));
+}
+
+bool getU32(Reader &rd, uint32_t &x) {
+    if (rd.pos + 4 > rd.buf.size()) return false;
+    x = 0;
+    for (int i = 0; i < 4; i++) x |= (uint32_t)(uint8_t)rd.buf[rd.pos + i] << (8 * i);
+    rd.pos += 4;
+    return true;
+}
+
+bool getFr(Reader &rd, Fr &x) { return getElt(rd, x); }
+bool getG1(Reader &rd, G1 &x) { return getElt(rd, x) && x.isValid(); }
+bool getG2(Reader &rd, G2 &x) { return getElt(rd, x) && x.isValid(); }
+bool getGT(Reader &rd, GT &x) { return getElt(rd, x) && isValidGT(x); }
+
+// ZKMP
+string encodeZKMP(ZKMP &pi) {
+    string out;
+    out += pi.msg.P_1.getStr(mcl::IoSerialize);
+    out += pi.msg.P_2.getStr(mcl::IoSerialize);
+    out += pi.msg.R_1.getStr(mcl::IoSerialize);
+    out += pi.msg.R_2.getStr(mcl::IoSerialize);
+    out += pi.msg.R_3.getStr(mcl::IoSerialize);
+    out += pi.response.s_r_I.getStr(mcl::IoSerialize);
+    out += pi.response.s_r_A.getStr(mcl::IoSerialize);
+    out += pi.response.s_tau_1.getStr(mcl::IoSerialize);
+    out += pi.response.s_tau_2.getStr(mcl::IoSerialize);
+    out += pi.response.s_delta_1.getStr(mcl::IoSerialize);
+    out += pi.response.s_delta_2.getStr(mcl::IoSerialize);
+    return out;
+}
+
+bool decodeZKMP(Reader &rd, ZKMP &pi) {
+    return getG1(rd, pi.msg.P_1) && getG1(rd, pi.msg.P_2) &&
+           getG1(rd, pi.msg.R_1) && getG1(rd, pi.msg.R_2) && getGT(rd, pi.msg.R_3) &&
+           getFr(rd, pi.response.s_r_I) && getFr(rd, pi.response.s_r_A) &&
+           getFr(rd, pi.response.s_tau_1) && getFr(rd, pi.response.s_tau_2) &&
+           getFr(rd, pi.response.s_delta_1) && getFr(rd, pi.response.s_delta_2);
+}
+
+// AZKMP: (P_1,i, P_2,i)_i, S, R_1, R_2, R_3, R_4, s_tau_1,i, s_r_i, s_r_A, s_delta_2, sbar_tau_2, sbar_delta_1, sbar_delta_2
+string encodeAZKMP(AZKMP &pi) {
+    uint32_t n = pi.msg.P_1s.size();
+    vector<string> pairs(n), resps(n);
+    #pragma omp parallel for
+    for (uint32_t i = 0; i < n; i++) {
+        pairs[i] = pi.msg.P_1s[i].getStr(mcl::IoSerialize) + pi.msg.P_2s[i].getStr(mcl::IoSerialize);
+        resps[i] = pi.response.s_tau_1s[i].getStr(mcl::IoSerialize) + pi.response.s_r_Is[i].getStr(mcl::IoSerialize);
+    }
+    string out;
+    for (uint32_t i = 0; i < n; i++) out += pairs[i];
+    out += pi.msg.S.getStr(mcl::IoSerialize);
+    out += pi.msg.R_1.getStr(mcl::IoSerialize);
+    out += pi.msg.R_2.getStr(mcl::IoSerialize);
+    out += pi.msg.R_3.getStr(mcl::IoSerialize);
+    out += pi.msg.R_4.getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < n; i++) out += resps[i];
+    out += pi.response.s_r_A.getStr(mcl::IoSerialize);
+    out += pi.response.s_delta_2.getStr(mcl::IoSerialize);
+    out += pi.response.sbar_tau_2.getStr(mcl::IoSerialize);
+    out += pi.response.sbar_delta_1.getStr(mcl::IoSerialize);
+    out += pi.response.sbar_delta_2.getStr(mcl::IoSerialize);
+    return out;
+}
+
+bool decodeAZKMP(Reader &rd, uint32_t n, AZKMP &pi) {
+    pi.msg.P_1s.resize(n); pi.msg.P_2s.resize(n);
+    pi.response.s_tau_1s.resize(n); pi.response.s_r_Is.resize(n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!getG1(rd, pi.msg.P_1s[i]) || !getG1(rd, pi.msg.P_2s[i])) return false;
+    }
+    if (!(getG1(rd, pi.msg.S) && getG1(rd, pi.msg.R_1) && getG1(rd, pi.msg.R_2) &&
+          getGT(rd, pi.msg.R_3) && getG1(rd, pi.msg.R_4))) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!getFr(rd, pi.response.s_tau_1s[i]) || !getFr(rd, pi.response.s_r_Is[i])) return false;
+    }
+    return getFr(rd, pi.response.s_r_A) && getFr(rd, pi.response.s_delta_2) &&
+           getFr(rd, pi.response.sbar_tau_2) && getFr(rd, pi.response.sbar_delta_1) &&
+           getFr(rd, pi.response.sbar_delta_2);
+}
+
+// ZKNMP
+string encodeZKNMP(ZKNMP &pi) {
+    string out;
+    out += pi.msg.P_1.getStr(mcl::IoSerialize);
+    out += pi.msg.P_2.getStr(mcl::IoSerialize);
+    out += pi.msg.Q_1.getStr(mcl::IoSerialize);
+    out += pi.msg.Q_2.getStr(mcl::IoSerialize);
+    out += pi.msg.R_1.getStr(mcl::IoSerialize);
+    out += pi.msg.R_2.getStr(mcl::IoSerialize);
+    out += pi.msg.R_3.getStr(mcl::IoSerialize);
+    out += pi.msg.R_4.getStr(mcl::IoSerialize);
+    out += pi.msg.R_5.getStr(mcl::IoSerialize);
+    out += pi.response.s_r_I.getStr(mcl::IoSerialize);
+    out += pi.response.s_r_A.getStr(mcl::IoSerialize);
+    for (int i = 0; i < 4; i++) out += pi.response.s_tau_i[i].getStr(mcl::IoSerialize);
+    for (int i = 0; i < 4; i++) out += pi.response.s_delta_i[i].getStr(mcl::IoSerialize);
+    return out;
+}
+
+bool decodeZKNMP(Reader &rd, ZKNMP &pi) {
+    if (!(getG1(rd, pi.msg.P_1) && getG1(rd, pi.msg.P_2) && getG1(rd, pi.msg.Q_1) &&
+          getG1(rd, pi.msg.Q_2) && getG1(rd, pi.msg.R_1) && getG1(rd, pi.msg.R_2) &&
+          getG1(rd, pi.msg.R_3) && getG1(rd, pi.msg.R_4) && getGT(rd, pi.msg.R_5) &&
+          getFr(rd, pi.response.s_r_I) && getFr(rd, pi.response.s_r_A))) return false;
+    for (int i = 0; i < 4; i++) if (!getFr(rd, pi.response.s_tau_i[i])) return false;
+    for (int i = 0; i < 4; i++) if (!getFr(rd, pi.response.s_delta_i[i])) return false;
+    return true;
+}
+
+// PoK2: R, z1, z2
+string encodePoK2(PoK2 &pi) {
+    return pi.R.getStr(mcl::IoSerialize) + pi.z1.getStr(mcl::IoSerialize) + pi.z2.getStr(mcl::IoSerialize);
+}
+
+bool decodePoK2(Reader &rd, PoK2 &pi) {
+    return getG2(rd, pi.R) && getFr(rd, pi.z1) && getFr(rd, pi.z2);
+}
+
+// PoKn: R, (z_i)_{i <= m}
+string encodePoKn(PoKn &pi) {
+    vector<string> zs(pi.zs.size());
+    #pragma omp parallel for
+    for (uint32_t i = 0; i < pi.zs.size(); i++) zs[i] = pi.zs[i].getStr(mcl::IoSerialize);
+    string out = pi.R.getStr(mcl::IoSerialize);
+    for (uint32_t i = 0; i < zs.size(); i++) out += zs[i];
+    return out;
+}
+
+bool decodePoKn(Reader &rd, uint32_t m, PoKn &pi) {
+    if (!getG2(rd, pi.R)) return false;
+    pi.zs.resize(m + 1);
+    for (uint32_t i = 0; i <= m; i++) if (!getFr(rd, pi.zs[i])) return false;
+    return true;
 }
 

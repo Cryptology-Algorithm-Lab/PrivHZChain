@@ -156,14 +156,15 @@ FrVec PolyMul(NttCtx &nttctx, const FrVec& a, const FrVec& b) {
     FrVec out(n, zeroFr());
 
     Ntt<Fr>& ntt = nttctx.getNtt(n);
-    ntt.ntt(lhs.data());
-    ntt.ntt(rhs.data());
+    ntt.ntt(lhs.data(), numThreads());
+    ntt.ntt(rhs.data(), numThreads());
 
+    #pragma omp parallel for
     for (std::size_t i = 0; i < n; ++i) {
         out[i] = lhs[i] * rhs[i];
     }
 
-    ntt.intt(out.data());
+    ntt.intt(out.data(), numThreads());
     out.resize(outSize);
     return PolyCondense(out);
 }

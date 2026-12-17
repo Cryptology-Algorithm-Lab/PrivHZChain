@@ -69,32 +69,50 @@ struct ZKMP {
     void prove(G2 C_I, G2 C_A, G1 pi_I, Fr r_I, Fr r_A);
 };
 
+// CRS for AZKMP
+struct AZKMPCRS {
+    uint32_t Nmax;
+    vector<G1> g_tau;
+    vector<G1> g_r;
+    G1 g_A;
+    G1 g_delta;
+    string digest;
+    double digest_us;     // time to compute the digest of (pp, g), reused by every proof and verification
+
+    void setup(ZKAccSetup &setup, uint32_t Nmax);
+};
+
 struct AZKMP {
     ZKAccSetup setup;
+    AZKMPCRS *crs;
     vector<G2> C_I;
     G2 C_A;
 
-    AZKMP(ZKAccSetup &setup) {
+    AZKMP(ZKAccSetup &setup, AZKMPCRS &crs) {
         this->setup = setup;
+        this->crs = &crs;
     }
 
-    void init(ZKAccSetup &setup);
+    void init(ZKAccSetup &setup, AZKMPCRS &crs);
 
     struct msg {
-        G1 P_1;
+        vector<G1> P_1s;
         vector<G1> P_2s;
+        G1 S;
         G1 R_1;
         G1 R_2;
         GT R_3;
+        G1 R_4;
     } msg;
 
     struct response {
-        Fr s_r_A;
-        Fr s_tau_1;
-        Fr s_tau_2;
+        FrVec s_tau_1s;
         FrVec s_r_Is;
-        FrVec s_delta_1s;
-        FrVec s_delta_2s;
+        Fr s_r_A;
+        Fr s_delta_2;
+        Fr sbar_tau_2;
+        Fr sbar_delta_1;
+        Fr sbar_delta_2;
     } response;
 
     void prove(vector<G2> &C_I, G2 C_A, vector<G1> &pi_I, FrVec r_I, Fr r_A);
@@ -182,7 +200,7 @@ struct ZKSP {
 
 // Verification
 bool ZKMP_verify(ZKMP *pi);
-bool AZKMP_verify(AZKMP *pi);
+bool AZKMP_verify(AZKMP *pi, AZKMPCRS &crs);
 bool ZKNMP_verify(ZKNMP *pi);
 bool ZKSP_verify(ZKSP *pi);
 
@@ -209,5 +227,40 @@ struct PoKn {
 
 bool PoKn_verify(PCS &pcs, PoKn *pi);
 
+
+// Encoding of proofs
+// Encoding: mcl IoSerialize (Fr 32 B, G1 48 B, G2 96 B, GT 576 B); counts as 4-byte little endian.
+// A proof encodes only its messages and responses; the statement comes from the verifier's context.
+// Decoding checks the exact length, the canonical encoding (re-encoding equals the input)
+// and group membership (G1/G2 isValid, GT isValidGT).
+
+struct Reader {
+    const string &buf;
+    size_t pos = 0;
+    Reader(const string &buf) : buf(buf) {}
+    bool done() const { return pos == buf.size(); }
+};
+
+void putU32(string &out, uint32_t x);
+bool getU32(Reader &rd, uint32_t &x);
+bool getFr(Reader &rd, Fr &x);
+bool getG1(Reader &rd, G1 &x);
+bool getG2(Reader &rd, G2 &x);
+bool getGT(Reader &rd, GT &x);
+
+string encodeZKMP(ZKMP &pi);
+bool decodeZKMP(Reader &rd, ZKMP &pi);
+
+string encodeAZKMP(AZKMP &pi);
+bool decodeAZKMP(Reader &rd, uint32_t n, AZKMP &pi);
+
+string encodeZKNMP(ZKNMP &pi);
+bool decodeZKNMP(Reader &rd, ZKNMP &pi);
+
+string encodePoK2(PoK2 &pi);
+bool decodePoK2(Reader &rd, PoK2 &pi);
+
+string encodePoKn(PoKn &pi);
+bool decodePoKn(Reader &rd, uint32_t m, PoKn &pi);
 
 #endif

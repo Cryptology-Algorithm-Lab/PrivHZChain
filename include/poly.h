@@ -10,12 +10,16 @@
 #include <unordered_map>
 #include <memory>
 #include <stdexcept>
+#include <omp.h>
 
 using namespace mcl;
 using namespace mcl::bn;
 using namespace std;
 
 std::size_t nextPow2(std::size_t n);
+
+// Threads for one operation: all OpenMP threads (server 20, user 1), or 1 inside a parallel region
+inline std::size_t numThreads() { return omp_in_parallel() ? 1 : omp_get_max_threads(); }
 
 // Coefficients are stored in little-endian order:
 //   a[0] + a[1] X + ... + a[d] X^d.

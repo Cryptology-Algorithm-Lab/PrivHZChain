@@ -53,3 +53,14 @@ target_compile_options(privhzchain_test PRIVATE $<$<CONFIG:Release>:-O2>)
 if(PRIVHZCHAIN_NATIVE)
     target_compile_options(privhzchain_test PRIVATE -march=native)
 endif()
+
+# Build information recorded in runs.csv
+execute_process(COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR} describe --always --dirty
+                OUTPUT_VARIABLE PRIVHZCHAIN_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/mcl rev-parse --short HEAD
+                OUTPUT_VARIABLE PRIVHZCHAIN_MCL_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+target_compile_definitions(privhzchain_test PRIVATE
+    PRIVHZCHAIN_COMMIT="${PRIVHZCHAIN_COMMIT}"
+    PRIVHZCHAIN_MCL_COMMIT="${PRIVHZCHAIN_MCL_COMMIT}"
+    PRIVHZCHAIN_BUILD_FLAGS="${CMAKE_BUILD_TYPE} -O2 native=${PRIVHZCHAIN_NATIVE} MCL_USE_OMP=1"
+)
