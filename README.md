@@ -76,6 +76,7 @@ Ubuntu 24.04's GCC 13 also sidesteps a build failure seen on older toolchains: G
 - `--mode local` reads `DIR/testvectors` (public data only), decodes and verifies them, and runs the participant-/peer-side workloads.
 - `--mode all` (default) runs `server`, then `local`, in one process.
 - `--threads N` sets the OpenMP and MCL thread count (default: 20 for `server`, 1 for `local`).
+- `--transfers N` runs only the A/Z/T cases with N transfers (k = 2N) on either device, e.g. `--transfers 64` for the first server → laptop check of the measurement request.
 - `--smoke` shrinks every size and repetition count for a quick functional run.
 - `--verbose` prints the summary table; `--no-verbose` suppresses it.
 
@@ -94,7 +95,7 @@ Benchmarks are grouped by which entity performs the work in the protocol. Sizes 
 | Case             | What it measures                                                                                                   |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `CRS`            | AZKMP CRS generation (k_max = 1,024): time, bytes, base count                                                      |
-| `A<k>-P`         | Aggregated membership proof (`ΠAMP`): prove, encode, proof / GT / framed bytes                                     |
+| `A<k>-P`         | Aggregated membership proof (`ΠAMP`): witness and opening randomness preparation, prove, encode, proof / GT / framed bytes, public input bytes |
 | `Z<k>-P`         | k individual ZK membership proofs on the same statements and witnesses: prove, encode, bytes                       |
 | `T<k>-P`         | Summary Tx generation from ID matching to Tx assembly, with stage timers, encode time, proof / Tx / reference sizes |
 | `check_*`        | Functional checks (repeated ID, new enrollment, smallest Summary, k = 1); rejection and Summary chain checks in the log |

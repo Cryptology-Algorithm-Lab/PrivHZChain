@@ -37,6 +37,7 @@ struct Config {
     uint32_t global_ids = 4242;
     uint32_t m_list = 2048;
     uint32_t check_k = 128;
+    uint32_t transfers = 0;       // --transfers N: only the batch cases with N transfers (k = 2N), e.g. the first 64-transfer check
     int warmups = 5;
     int repeats = 30;
     int setup_reps = 10;
@@ -696,10 +697,26 @@ static void AZKMP_server(Dataset &d, ZKAccSetup &setup, AZKMPCRS &crs,
     std::string header = "PrivHZChain_Manager";   // bogus header: PrivHZChain_{Role}
     AZKMP azkmp(setup, crs);
     std::vector<std::string> samples;
+    size_t input_bytes = d.C_locp.getStr(mcl::IoSerialize).size();
+    for (auto &C : d.C_Is) input_bytes += C.getStr(mcl::IoSerialize).size();
     for (int it = 0; it < W + R; it++) {
         std::string sid = sampleId(base, it); int wu = it < W;
+        // Witness and opening randomness preparation (request p.2, 01), timed apart from the proof:
+        // w_i = g1^{q_i(s)}, q_i(X) = I_loc(X) / (X + id_i), from the public powers in pp
+        auto p0 = Clock::now();
+        FrVec curPoly = constructMemPoly(setup.pcs->pp.nttctx, d.I_loc);
+        std::vector<G1> W_Is(d.k);
+        #pragma omp parallel for
+        for (uint32_t i = 0; i < d.k; i++) {
+            FrvT_2 divret = PolyDiv(curPoly, {d.ids[i], 1});
+            W_Is[i] = setup.pcs->commit_g1(get<0>(divret));
+        }
+        FrVec r_Is(d.gamma_Is.begin(), d.gamma_Is.begin() + d.k);
+        auto p1 = Clock::now();
+        if (W_Is != d.W_Is) throw std::runtime_error("AZKMP: prepared witnesses differ");
+
         auto t0 = Clock::now();
-        azkmp.prove(d.C_Is, d.C_locp, d.W_Is, d.r_Is, d.gamma_locp);
+        azkmp.prove(d.C_Is, d.C_locp, W_Is, r_Is, d.gamma_locp);
         auto t1 = Clock::now();
         std::string bytes = encodeAZKMP(azkmp);
         auto t2 = Clock::now();
@@ -709,8 +726,12 @@ static void AZKMP_server(Dataset &d, ZKAccSetup &setup, AZKMPCRS &crs,
         int ok = decodeAZKMP(rd, d.k, chk) && rd.done() && AZKMP_verify(&chk, crs);
         std::string fail = ok ? "" : "server verification failed";
         g_bench.add(cid, sid, d.id, it, wu, "prove_us", us_since(t0, t1), "us", ok, fail);
+        g_bench.add(cid, sid, d.id, it, wu, "local_witness_us", us_since(p0, p1), "us", ok, fail,
+                    "witness and opening randomness preparation, apart from prove_us");
         g_bench.add(cid, sid, d.id, it, wu, "encode_us", us_since(t1, t2), "us", ok, fail);
         g_bench.add(cid, sid, d.id, it, wu, "proof_bytes", bytes.size(), "B", ok, fail);
+        g_bench.add(cid, sid, d.id, it, wu, "external_input_bytes", input_bytes, "B", ok, fail,
+                    "public input (C_i)_i and C'_loc, not in proof_bytes");
         g_bench.add(cid, sid, d.id, it, wu, "gt_bytes", azkmp.msg.R_3.getStr(mcl::IoSerialize).size(), "B", ok, fail);
         g_bench.add(cid, sid, d.id, it, wu, "framed_bytes", header.size() + bytes.size(), "B", ok, fail,
                     "bogus header " + header);
@@ -1233,13 +1254,14 @@ static void SummaryChainTest(PCS &pcs, ZKAccSetup &setup, AZKMPCRS &crs) {
 
 static void usage(const char* prog) {
     std::cerr << "usage: " << prog
-              << " [--mode local|server|all] [--dir DIR] [--threads N] [--smoke] [--verbose|--no-verbose]\n"
+              << " [--mode local|server|all] [--dir DIR] [--threads N] [--transfers N] [--smoke] [--verbose|--no-verbose]\n"
               << "  --mode server  CRS, AZKMP / ZKMP x k / Summary generation (k = 128, 256, 512, 1024),\n"
               << "                 functional checks, GM setup; writes test vectors to DIR/testvectors\n"
               << "  --mode local   verifies DIR/testvectors (AZKMP, ZKMP x k, Summary, functional checks),\n"
               << "                 OwnPf, NonOwnPf; ZKMP, ZKSP, ZKNMP, TxGen (test log only)\n"
               << "  --mode all     server, then local (default)\n"
               << "  --threads N    OpenMP and MCL threads (default: server 20, local 1)\n"
+              << "  --transfers N  only the A/Z/T cases with N transfers (k = 2N), e.g. 64 for the first check\n"
               << "  --smoke        tiny sizes and repetitions for a functional run\n"
               << "  Outputs: DIR/{measurements,statistics,runs}.csv (cases of cases.csv), DIR/test_<device>.log, appended\n";
 }
@@ -1262,7 +1284,7 @@ static void run_server() {
     PCS pcs; pcs.setup(g_cfg.global_ids + 1);
     ZKAccSetup setup; setup.setup_from_pcs(pcs);
 
-    CRS_test(setup);
+    if (!g_cfg.transfers) CRS_test(setup);
 
     AZKMPCRS crs; crs.setup(setup, g_cfg.k_max);
     int W = g_cfg.warmups, R = g_cfg.repeats;
@@ -1274,6 +1296,7 @@ static void run_server() {
         ZKMP_batch_server(d, setup, crs, "Z" + ks, "Z" + ks + "-P", W, R);
         Summary_server(d, pcs, setup, crs, "T" + ks, "T" + ks + "-P", W, R);
     }
+    if (g_cfg.transfers) return;
     for (auto &c : checks()) {
         Dataset d = makeDataset(pcs, crs, c.condition, c.k, c.var);
         writeFile(vecPath(d.id + ".bin"), encodeDataset(d, pcs));
@@ -1304,6 +1327,7 @@ static void run_local() {
         ZKMP_batch_laptop(d, setup, "Z" + ks, "Z" + ks + "-V", "Z" + ks + "-P");
         Summary_laptop(d, pcs, setup, crs, "T" + ks, "T" + ks + "-V", "T" + ks + "-P");
     }
+    if (g_cfg.transfers) return;
     for (auto &c : checks()) {
         Dataset d = load(c.condition);
         if (c.summary) Summary_laptop(d, pcs, setup, crs, c.name, c.name, c.name);
@@ -1337,6 +1361,8 @@ int main(int argc, char** argv) {
             g_cfg.dir = argv[++i];
         } else if (a == "--threads" && i + 1 < argc) {
             g_cfg.threads = std::stoi(argv[++i]);
+        } else if (a == "--transfers" && i + 1 < argc) {
+            g_cfg.transfers = std::stoi(argv[++i]);
         } else if (a == "--smoke") {
             g_cfg.smoke();
         } else if (a == "--verbose") {
@@ -1354,6 +1380,11 @@ int main(int argc, char** argv) {
             usage(argv[0]);
             return 1;
         }
+    }
+
+    if (g_cfg.transfers) {
+        if (2 * g_cfg.transfers > g_cfg.k_max) { std::cerr << "--transfers: 2N exceeds k_max " << g_cfg.k_max << "\n"; return 1; }
+        g_cfg.ks = {2 * g_cfg.transfers};
     }
 
     std::vector<std::string> phases;
