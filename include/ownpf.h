@@ -32,16 +32,16 @@ struct OwnPf {
     );
 };
 
+// Non-ownership proof (Fig. 13): Pi_NMP for A_sus = Com(pp, S_sus) and A
 struct NonOwnPf {
     ZKAccSetup &setup;
     ZKNMP &piNMP;
-    PoK2 &piPoK;
 
     void init(ZKAccSetup &setup);
 
     void prove(
-        G2 C_id, G2 C_A, Fr n, 
-        FrVec &A, Fr id, Fr r, Fr delta
+        G2 C_A, Fr n,
+        FrVec &A, Fr delta
     );
 };
 

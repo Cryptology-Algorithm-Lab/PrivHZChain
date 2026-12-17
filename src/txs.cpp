@@ -84,7 +84,7 @@ Tx_Exit Tx_Exit_Gen (
 
     string buf = Cp.getStr() + A2.getStr();
     Fr Adr; Adr.setHashOf(buf);
-    Tx_Base Tx_out1; Tx_out1.A = A1;
+    Tx_Base Tx_out1; Tx_out1.Adr.clear(); Tx_out1.C.clear(); Tx_out1.A = A1;   // (null, null, A_1)
     Tx_Base Tx_out2 = {Adr, Cp, A2};
 
     auto time2 = chrono::steady_clock::now();

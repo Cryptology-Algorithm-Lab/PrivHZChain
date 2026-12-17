@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <sstream>
 #include <functional>
+#include <type_traits>
 #include <ctime>
 #include <omp.h>
 #include <sys/utsname.h>
@@ -327,22 +328,22 @@ static std::vector<std::string> unpackSamples(const std::string &buf, int &warmu
     return out;
 }
 
-// pp = (g1^{s^i}, g2^{s^i}, h2^{s^i})_i; s is not stored
+// pp = ({g1^{s^i}, g2^{s^i}}_i, h2) as in Section IV-A; g and h are derived by setup_from_pcs; s is not stored
 static std::string encodePP(PCS &pcs) {
     std::string out; putU32(out, pcs.pp.g1si.size());
     for (auto &x : pcs.pp.g1si) out += x.getStr(mcl::IoSerialize);
     for (auto &x : pcs.pp.g2si) out += x.getStr(mcl::IoSerialize);
-    for (auto &x : pcs.pp.h2si) out += x.getStr(mcl::IoSerialize);
+    out += pcs.pp.h2si[0].getStr(mcl::IoSerialize);
     return out;
 }
 
 static void decodePP(Reader &rd, PCS &pcs) {
     uint32_t n;
-    if (!getU32(rd, n) || (size_t)n * 240 > rd.buf.size() - rd.pos) throw std::runtime_error("bad pp file");
-    pcs.pp.g1si.resize(n); pcs.pp.g2si.resize(n); pcs.pp.h2si.resize(n);
+    if (!getU32(rd, n) || (size_t)n * 144 + 96 > rd.buf.size() - rd.pos) throw std::runtime_error("bad pp file");
+    pcs.pp.g1si.resize(n); pcs.pp.g2si.resize(n); pcs.pp.h2si.resize(1);
     for (auto &x : pcs.pp.g1si) if (!getG1(rd, x)) throw std::runtime_error("bad pp file");
     for (auto &x : pcs.pp.g2si) if (!getG2(rd, x)) throw std::runtime_error("bad pp file");
-    for (auto &x : pcs.pp.h2si) if (!getG2(rd, x)) throw std::runtime_error("bad pp file");
+    if (!getG2(rd, pcs.pp.h2si[0])) throw std::runtime_error("bad pp file");
     pcs.pp.nttctx.init(n);
 }
 
@@ -629,8 +630,8 @@ static Dataset decodeDataset(const std::string &id, const std::string &buf, PCS 
     Reader rd(buf); uint32_t n, x;
     if (pcs) decodePP(rd, *pcs);
     else {
-        if (!getU32(rd, n) || (size_t)n * 240 > buf.size() - rd.pos) throw std::runtime_error("bad dataset file " + id);
-        rd.pos += (size_t)n * 240;
+        if (!getU32(rd, n) || (size_t)n * 144 + 96 > buf.size() - rd.pos) throw std::runtime_error("bad dataset file " + id);
+        rd.pos += (size_t)n * 144 + 96;
     }
     bool ok = getU32(rd, d.k) && getU32(rd, d.ledger.L) && getU32(rd, d.v) &&
               getU32(rd, d.n_global) && getU32(rd, d.n_prev) && getU32(rd, d.n_cur) && getU32(rd, d.unique_ids) &&
@@ -998,7 +999,7 @@ static void OwnershipRun(const std::string &name, uint32_t val, Fr n, VerifyMP v
     ZKAccSetup setup; setup.setup_from_pcs(pcs);
     MP mp(setup);
     PoK2 pipok(setup);
-    Proof proof = {setup, mp, pipok};
+    constexpr bool own = std::is_same<Proof, OwnPf>::value;   // OwnPf: PoK2 + Pi_MP; NonOwnPf (Fig. 13): Pi_NMP only
 
     FrVec A(val);
     for (uint32_t i = 0; i < val; i++) A[i] = Fr(i + 2);
@@ -1019,15 +1020,16 @@ static void OwnershipRun(const std::string &name, uint32_t val, Fr n, VerifyMP v
     for (int it = 0; it < W + g_cfg.repeats; it++) {
         std::string sid = sampleId(cid, it); int wu = it < W;
         auto t0 = Clock::now();
-        proof.prove(C_id, C_A, n, A, id, r, delta);
+        if constexpr (own) { OwnPf proof = {setup, mp, pipok}; proof.prove(C_id, C_A, n, A, id, r, delta); }
+        else { NonOwnPf proof = {setup, mp}; proof.prove(C_A, n, A, delta); }
         auto t1 = Clock::now();
-        std::string bytes = encodePoK2(pipok) + encodeOf(mp);
+        std::string bytes = (own ? encodePoK2(pipok) : std::string()) + encodeOf(mp);
 
         auto t2 = Clock::now();
         Reader rd(bytes);
-        bool dec = decodePoK2(rd, vpok) && decodeOf(rd, vmp) && rd.done();
+        bool dec = (!own || decodePoK2(rd, vpok)) && decodeOf(rd, vmp) && rd.done();
         auto t3 = Clock::now();
-        bool ok = dec && PoK2_verify(&vpok) && verifyMP(&vmp);
+        bool ok = dec && (!own || PoK2_verify(&vpok)) && verifyMP(&vmp);
         auto t4 = Clock::now();
         std::string fail = !dec ? "decode failed" : (!ok ? "verification failed" : "");
         g_bench.add(cid, sid, "", it, wu, "prove_us", us_since(t0, t1), "us", ok, fail);

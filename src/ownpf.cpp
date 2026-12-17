@@ -77,15 +77,12 @@ bool OwnPf_verify(OwnPf *pi) {
 void NonOwnPf::init(ZKAccSetup &setup) {
     this->setup = setup;
     this->piNMP.init(setup);
-    this->piPoK.init(setup);
 }
 
 void NonOwnPf::prove(
-    G2 C_id, G2 C_A, Fr n, 
-    FrVec &A, Fr id, Fr r, Fr delta
+    G2 C_A, Fr n,
+    FrVec &A, Fr delta
 ) {
-    G2 C_pok = C_id - setup.g2si[1];
-
     // Witness Generation
     tuple<G1,G1> wits = nonMemWitGen(*setup.pcs, A, n);
     G1 w_1 = get<0>(wits);
@@ -96,15 +93,11 @@ void NonOwnPf::prove(
     G2 C_I = setup.pcs->commit_g2(nPoly);
 
 
-    piPoK.prove(C_pok, id, r);
     piNMP.prove(C_I, C_A, w_1, w_2, Fr(0), delta);
 }
 
 // Verify
 bool NonOwnPf_verify(NonOwnPf *pi) {
-    bool flag1 = PoK2_verify(&pi->piPoK);
-    bool flag2 = ZKNMP_verify(&pi->piNMP);
-
-    return flag1 && flag2;
+    return ZKNMP_verify(&pi->piNMP);
 }
 
