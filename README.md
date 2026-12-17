@@ -33,10 +33,10 @@ cmake --build build -j
 
 This produces the benchmark executable at `build/test`.
 
-The project's own sources compile with `-O2` and **without** `-march=native` by default, so numbers stay comparable across machines. To let the compiler use the host's full instruction set (e.g. AVX-512 or IFMA), enable the native option:
+The project's own sources compile with `-O2` and `-march=native` by default, so the binary uses the build machine's instruction set; build it on the machine that runs it (the Docker image likewise). mcl is compiled with its own options and selects its AVX-512 code at run time either way. To build without `-march=native`:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPRIVHZCHAIN_NATIVE=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPRIVHZCHAIN_NATIVE=OFF
 cmake --build build -j
 ```
 

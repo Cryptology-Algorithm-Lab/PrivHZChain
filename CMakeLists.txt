@@ -13,7 +13,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(PRIVHZCHAIN_NATIVE "Compile with -march=native" OFF)
+option(PRIVHZCHAIN_NATIVE "Compile with -march=native" ON)
 
 # Vendored mcl (BLS12-381 path; no GMP). Exports mcl::mcl_st.
 set(MCL_USE_GMP       OFF CACHE BOOL "" FORCE)
@@ -45,8 +45,6 @@ target_link_libraries(privhzchain_test PRIVATE
     mcl::mcl_st
     OpenMP::OpenMP_CXX
 )
-# To activate Multithreaded MSM in mcl
-target_compile_definitions(privhzchain_test PRIVATE MCL_USE_OMP=1)
 
 target_compile_options(privhzchain_test PRIVATE $<$<CONFIG:Release>:-O2>)
 
@@ -62,5 +60,5 @@ execute_process(COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/mcl rev-parse --short
 target_compile_definitions(privhzchain_test PRIVATE
     PRIVHZCHAIN_COMMIT="${PRIVHZCHAIN_COMMIT}"
     PRIVHZCHAIN_MCL_COMMIT="${PRIVHZCHAIN_MCL_COMMIT}"
-    PRIVHZCHAIN_BUILD_FLAGS="${CMAKE_BUILD_TYPE} -O2 native=${PRIVHZCHAIN_NATIVE} MCL_USE_OMP=1"
+    PRIVHZCHAIN_BUILD_FLAGS="${CMAKE_BUILD_TYPE}$<$<CONFIG:Release>: -O2> native=${PRIVHZCHAIN_NATIVE}"
 )

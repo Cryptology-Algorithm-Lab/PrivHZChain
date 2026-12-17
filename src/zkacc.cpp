@@ -196,13 +196,14 @@ void AZKMPCRS::setup(ZKAccSetup &setup, uint32_t Nmax) {
     hashAndMapToG1(this->g_A, "PrivHZChain-AZKMP-g_A");
     hashAndMapToG1(this->g_delta, "PrivHZChain-AZKMP-g_delta");
 
-    // Digest of (pp, g)
+    // Digest of (pp, g): pp = (g1^{s^i}, g2^{s^i}, h2^{s^i})_i
     auto digest_t0 = std::chrono::steady_clock::now();
     uint32_t D = setup.pcs->pp.g1si.size();
     vector<string> parts(D + Nmax);
     #pragma omp parallel for
     for (uint32_t i = 0; i < D + Nmax; i++) {
-        if (i < D) parts[i] = setup.pcs->pp.g1si[i].getStr(mcl::IoSerialize) + setup.pcs->pp.g2si[i].getStr(mcl::IoSerialize);
+        if (i < D) parts[i] = setup.pcs->pp.g1si[i].getStr(mcl::IoSerialize) + setup.pcs->pp.g2si[i].getStr(mcl::IoSerialize)
+                            + setup.pcs->pp.h2si[i].getStr(mcl::IoSerialize);
         else parts[i] = this->g_tau[i-D].getStr(mcl::IoSerialize) + this->g_r[i-D].getStr(mcl::IoSerialize);
     }
     string buf;
@@ -210,7 +211,10 @@ void AZKMPCRS::setup(ZKAccSetup &setup, uint32_t Nmax) {
         buf += parts[i].substr(0, 48);
     }
     for (uint32_t i = 0; i < D; i++) {
-        buf += parts[i].substr(48);
+        buf += parts[i].substr(48, 96);
+    }
+    for (uint32_t i = 0; i < D; i++) {
+        buf += parts[i].substr(144);
     }
     buf += setup.Frakg.getStr(mcl::IoSerialize);
     buf += setup.Frakh.getStr(mcl::IoSerialize);
