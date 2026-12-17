@@ -108,7 +108,7 @@ Benchmarks are grouped by which entity performs the work in the protocol. Sizes 
 | `T<k>-V`                    | Complete Summary verification: decoding, ledger check, output check, PoID / AZKMP / PoA    |
 | `check_*`                   | Functional checks on the server's test vectors, the rejection checks and the Summary chain checks |
 | `OwnPf<n>`, `NonOwnPf<n>`   | Ownership / non-ownership proofs for investigation: prove, verify (total and core)         |
-| `ZKMP8`, `ZKSP8`, `ZKNMP8`, `TxGen<n>` | Earlier tests, re-measured after the FS hash change (Table II, Fig. 14, Table III): prove / verify, Entry / Transfer / Exit generation and verification for n = 256, 512, 1024, 2048; statistics in the test log only |
+| `ZKMP`, `ZKSP`, `ZKNMP`, `TxGen` | Earlier tests, re-measured after the FS hash change (Table II, Fig. 14, Table III): prove / verify (size = 8), Entry / Transfer / Exit generation and verification (size = number of SNs: 256, 512, 1024, 2048); statistics in the test log only |
 
 ## Repository layout
 

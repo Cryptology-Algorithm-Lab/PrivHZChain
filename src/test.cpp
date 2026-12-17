@@ -136,13 +136,13 @@ struct Bench {
     // Not cases of cases.csv: written to the test log only, not to the CSV files.
     void record(const std::string& test, long size, const std::string& metric, std::vector<double> s) {
         Stat st = stats(s, 0);
-        std::cout << "  " << test << size << " " << metric << "_us: mean " << num(st.mean) << " median " << num(st.median)
+        std::cout << "  [" << test << "] size=" << size << " " << metric << "_us: mean " << num(st.mean) << " median " << num(st.median)
                   << " p95 " << num(st.p95) << " sd " << num(st.sd) << " min " << num(st.min) << " max " << num(st.max)
                   << " n " << st.n_valid << " (" << g_cfg.device << ", " << omp_get_max_threads() << " threads)" << std::endl;
     }
 
     void value(const std::string& test, long size, const std::string& metric, double v) {
-        std::cout << "  " << test << size << " " << metric << "_us: " << num(v) << " n 1 ("
+        std::cout << "  [" << test << "] size=" << size << " " << metric << "_us: " << num(v) << " n 1 ("
                   << g_cfg.device << ", " << omp_get_max_threads() << " threads)" << std::endl;
     }
 
